@@ -4,12 +4,10 @@
 02_extract_features.py
 ======================
 Extracts topographic features from synthetic landscape elevation grids for
-training the LE-ML inverse model pipeline described in:
+training the LE-ML inverse model pipeline.
 
-    Saturay et al. (2026). [Title]. [Journal] [vol(num)pages]. [DOI]
-
-This script implements the feature generation step (Section 3.1, Feature
-generation) and operates in two stages that can be run independently:
+This script implements the feature generation step and operates in two
+stages that can be run independently:
 
 Stage 1 -- rasnet
     Loads a steady-state elevation grid (.npy), adds measurement noise,
@@ -25,8 +23,8 @@ Stage 1 -- rasnet
 
 Stage 2 -- features
     Loads rasnet (.pkl) files and computes the full 39-feature vector for
-    each landscape: 28 raster-based features (Table 2 in paper) and 11
-    network-based features (Table 3 in paper). Saves label-feature
+    each landscape: 28 raster-based features and 11 network-based
+    features. Saves label-feature
     DataFrames as .pkl files ready for model training.
 
 Usage
@@ -83,7 +81,7 @@ Output (Stage 2)
 
 Feature Names
 -------------
-    Raster-based (28 features, Table 2 in paper):
+    Raster-based (28 features):
         Z_mean, Z_cv, Z_med, Z_max, Z_skew, Z_kurt
         grd_mean, grd_std, grd_med, grd_max, grd_skew, grd_kurt
         crv_mean, crv_std, crv_min, crv_med, crv_max, crv_skew, crv_kurt
@@ -92,7 +90,7 @@ Feature Names
         hyp_int
         Ly
 
-    Network-based (11 features, Table 3 in paper):
+    Network-based (11 features):
         n_nodes, Rb, Rl, Rb0, Rl0
         n0, L0, l0_mean, rlf0_mean, grd0_mean, path_max
 
@@ -136,15 +134,15 @@ from pipeline_utils import _git_hash
 
 ELEV_ERR   = 10.0  # Default elevation measurement error magnitude (m)
                     # Represents ±10m random noise simulating DEM uncertainty
-                    # (Section 3.1, preprocessing; Mercuri et al., 2006)
+                    # (Mercuri et al., 2006)
 TS_INDEX   = 99    # Default time step index for steady-state snapshot
                     # Index 99 = final time step (t = T_ss); zero-based
 DX         = 30    # Grid cell resolution (m); must match forward model
 
 MEDIAN_FILTER_SIZE = 5   # Size of median filter applied before gradient and
-                          # curvature computation (Section 3.1 in paper)
+                          # curvature computation
 HTCURV_MAX_GRAD    = 20  # Maximum gradient (degrees) for hilltop curvature
-                          # cells (Hurst et al., 2012; Section 3.1 in paper)
+                          # cells (Hurst et al., 2012)
 
 
 # =============================================================================
@@ -204,7 +202,7 @@ def load_elev_grid(fp, dx=DX, elev_err=ELEV_ERR,
     including open boundary rows, then sets up the same boundary conditions
     used during landscape generation (closed left/right, open top/bottom).
 
-    Noise simulates DEM measurement uncertainty (Section 3.1 in paper).
+    Noise simulates DEM measurement uncertainty.
     Noise is drawn from a uniform distribution over [-elev_err, +elev_err],
     i.e., (np.random.rand() - 0.5) * elev_err * 2. The resulting negative
     elevations are set to zero to prevent unphysical values.
@@ -247,7 +245,7 @@ def load_elev_grid(fp, dx=DX, elev_err=ELEV_ERR,
     z = mg.add_zeros("topographic__elevation", at="node")
     z += arr.flatten()
 
-    # Add elevation measurement noise (Section 3.1, preprocessing)
+    # Add elevation measurement noise
     if add_noise:
         np.random.seed(elev_seed)   # See DATA_PROVENANCE.md
         noise = (np.random.rand(mg.number_of_nodes) - 0.5) * elev_err * 2
@@ -271,8 +269,7 @@ def extract_channels_from_grid(mg,
     Flow routing uses D8 with depression filling (DepressionFinderAndRouter).
     The ChannelProfiler is run with no drainage area threshold
     (minimum_cell_contrib_channel=1), which extends the network into the
-    hillslope domain and enables zero-order edge detection — the key
-    methodological choice described in Section 3.1 of the paper.
+    hillslope domain and enables zero-order edge detection.
 
     Watersheds whose outlets drain into, or are adjacent to, the closed
     left/right grid boundaries are excluded from the network and masked out
@@ -315,7 +312,7 @@ def extract_channels_from_grid(mg,
     )
     fac.run_one_step()
 
-    # Channel extraction with no drainage area threshold (Section 3.1)
+    # Channel extraction with no drainage area threshold
     channels = ChannelProfiler(
         mg,
         number_of_watersheds=number_of_watersheds,
@@ -420,8 +417,8 @@ def _assign_stream_order(G):
     branches are assigned order zero rather than order one. This emphasizes
     that the uppermost drainages may not be true streams but rather hillslope
     flow paths — i.e., zero-order basins (Tsuboyama et al., 2000). This
-    extension into the hillslope domain is central to the zero-order drainage
-    finding in Section 3.5 of the paper.
+    extension into the hillslope domain is what makes zero-order edges
+    available as features.
 
     Ordering rules:
       - Source nodes (in-degree = 0): assigned order 0
@@ -477,15 +474,16 @@ def compute_raster_features(mg, mask):
     curvature, and hilltop curvature — each computed over the valid (masked)
     core nodes. Landscape width Ly and hypsometric integral are also included.
 
-    Feature names and symbols follow Table 2 in Saturay et al. (2025):
+    Feature names and symbols:
 
     Elevation (Z): Z_mean, Z_cv, Z_med, Z_max, Z_skew, Z_kurt
         Coefficient of variation (cv = std/mean) is used instead of std
-        for elevation, as it is more indicative of terrain roughness.
+        for elevation. It is more indicative of terrain roughness, as it
+        removes the effect of vertical scale.
 
     Gradient (grd): grd_mean, grd_std, grd_med, grd_max, grd_skew, grd_kurt
         Gradient magnitude computed from finite differences on a 5×5
-        median-filtered elevation grid (Section 3.1).
+        median-filtered elevation grid.
 
     Curvature (crv): crv_mean, crv_std, crv_min, crv_med, crv_max,
                      crv_skew, crv_kurt
@@ -496,7 +494,7 @@ def compute_raster_features(mg, mask):
                                 htcrv_max, htcrv_skew, htcrv_kurt
         Subset of curvature for cells with: drainage area = 1 cell (no
         contributing cells), positive curvature, and gradient < 20°.
-        After Hurst et al. (2012); Section 3.1 in paper.
+        After Hurst et al. (2012).
 
     Hypsometric integral (hyp_int): area under the normalized elevation-area
         curve (Strahler, 1952).
@@ -526,15 +524,15 @@ def compute_raster_features(mg, mask):
     # Smooth elevation before derivative computation (5×5 median filter)
     zs  = ndimage.median_filter(z, size=MEDIAN_FILTER_SIZE)
 
-    # Gradient: magnitude of finite-difference first derivatives (Section 3.1)
+    # Gradient: magnitude of finite-difference first derivatives
     dz_dy, dz_dx = np.gradient(zs)
     grd = np.sqrt((dz_dx / mg.dx) ** 2 + (dz_dy / mg.dx) ** 2)
 
-    # Curvature: negative Laplacian (convention: +ve = convex; Section 3.1)
+    # Curvature: negative Laplacian (convention: +ve = convex)
     crv = -ndimage.laplace(zs) / mg.dx ** 2
 
     # Hilltop curvature: convex cells, low gradient, no contributing area
-    # (Hurst et al., 2012; Section 3.1)
+    # (Hurst et al., 2012)
     htcrv = np.where(da  == 1,   crv,  np.nan)   # no contributing cells
     htcrv = np.where(crv >  0,   htcrv, np.nan)  # convex surfaces only
     htcrv = np.where(
@@ -548,7 +546,7 @@ def compute_raster_features(mg, mask):
     htcrv = np.where(mask, htcrv, np.nan)
 
     # --- Compute statistics for each field ---
-    # Elevation: cv instead of std (Table 2, footnote)
+    # Elevation: cv instead of std
     features['Z_mean'] = np.nanmean(z)
     features['Z_cv']   = np.nanstd(z) / np.nanmean(z)   # coefficient of variation
     features['Z_med']  = np.nanmedian(z)
@@ -564,7 +562,7 @@ def compute_raster_features(mg, mask):
     features['grd_skew'] = float(st.skew(grd, axis=None, nan_policy='omit'))
     features['grd_kurt'] = float(st.kurtosis(grd, axis=None, nan_policy='omit'))
 
-    # Curvature (includes min; Table 2)
+    # Curvature (includes min)
     features['crv_mean'] = np.nanmean(crv)
     features['crv_std']  = np.nanstd(crv)
     features['crv_min']  = np.nanmin(crv)
@@ -573,7 +571,7 @@ def compute_raster_features(mg, mask):
     features['crv_skew'] = float(st.skew(crv, axis=None, nan_policy='omit'))
     features['crv_kurt'] = float(st.kurtosis(crv, axis=None, nan_policy='omit'))
 
-    # Hilltop curvature (includes min; Table 2)
+    # Hilltop curvature (includes min)
     features['htcrv_mean'] = np.nanmean(htcrv)
     features['htcrv_std']  = np.nanstd(htcrv)
     features['htcrv_min']  = np.nanmin(htcrv)
@@ -582,7 +580,7 @@ def compute_raster_features(mg, mask):
     features['htcrv_skew'] = float(st.skew(htcrv, axis=None, nan_policy='omit'))
     features['htcrv_kurt'] = float(st.kurtosis(htcrv, axis=None, nan_policy='omit'))
 
-    # Hypsometric integral (Strahler, 1952; Section 3.1)
+    # Hypsometric integral (Strahler, 1952)
     features['hyp_int'] = _compute_hypsometric_integral(mg, mask)
 
     return features
@@ -620,16 +618,21 @@ def compute_network_features(G, mg):
     """
     Compute 11 network-based topographic features from a drainage graph.
 
-    Features follow Table 3 in Saturay et al. (2025). Catchment-level
-    metrics are aggregated to landscape level using catchment-weighted means,
-    where the weight for each catchment is its number of essential nodes.
+    Catchment-level metrics are aggregated to landscape level using
+    catchment-weighted means, where the weight for each catchment is its
+    number of source, junction, and outlet nodes -- the nodes retained when
+    through nodes are removed by the simplification.
 
     Landscape-level features:
-        n_nodes   Total number of essential nodes in the network
-        Rb        Geometric mean bifurcation ratio (all orders)
-        Rl        Geometric mean length ratio (all orders)
-        Rb0       Bifurcation ratio for zero-order edges specifically
-        Rl0       Length ratio for zero-order edges specifically
+        n_nodes   Total number of source, junction, and outlet nodes
+        Rb        Bifurcation ratio, from a least-squares fit of
+                  ln(N_o) on order o over all orders present
+        Rl        Length ratio, from a least-squares fit of
+                  ln(L_mean_o) on order o over all orders present
+        Rb0       Bifurcation ratio between the two lowest orders,
+                  N_0 / N_1, taken directly rather than by fitting
+        Rl0       Length ratio between the two lowest orders,
+                  L_mean_1 / L_mean_0, taken directly rather than by fitting
 
     Catchment-weighted mean features (zero-order edges):
         n0        Number of zero-order edges per catchment
@@ -712,15 +715,36 @@ def compute_network_features(G, mg):
 def _compute_bifurcation_length_ratios(G):
     """
     Compute bifurcation and length ratios using linear regression.
-    
-    Horton's Law of Stream Numbers: log(Nw) = a - w * log(Rb)
-    Horton's Law of Stream Lengths: log(L_mean_w) = b + w * log(Rl)
-    
+
+    For every adjacent pair of edge orders present, a bifurcation ratio and
+    a length ratio are defined, so a landscape has several of each rather
+    than a single value. Reducing them to one value per landscape requires
+    an assumption about how the ratios behave across orders; Horton's laws
+    of stream numbers and stream lengths supply one, that each is constant:
+
+        N_o / N_(o+1) = Rb,    L_mean_(o+1) / L_mean_o = Rl
+
+    Those laws are stated for streams delineated by a drainage area
+    threshold, whereas the same form is applied here to the edges of the
+    flow path network under the modified ordering, so the ratios are
+    analogous to the stream-based ones rather than identical to them.
+
+    Constancy across all orders makes each quantity log-linear in order o:
+
+        ln(N_o)      = a - o * ln(Rb)
+        ln(L_mean_o) = b + o * ln(Rl)
+
+    with intercepts a and b, each fitted together with its slope over all
+    orders present. Rb0 and Rl0 are instead taken directly between the two
+    lowest orders, which is what the fit reduces to when the order range is
+    restricted to two points.
+
     Parameters
     ----------
     G : nx.DiGraph
         Edges must have 'str_order' and 'length' attributes.
-        Edges are assumed to be individual stream reaches.
+        Each edge is one flow path segment, between source, junction, or
+        outlet nodes.
 
     Returns
     -------
@@ -949,7 +973,7 @@ def run_stage2_features(data_dir, output_dir, job_id, git_hash='latest',
     The output DataFrame has one row per landscape with columns for:
       - LE parameter labels: u, kh, ks, ly, job_id, landscape_idx, ts_index
       - Derived labels: u_ks = u/ks, kh_ks = kh/ks  (raw ratios; log-transformed at training time)
-      - 39 topographic features (Tables 2-3 in paper)
+      - 39 topographic features
 
     Parameters
     ----------
@@ -1073,7 +1097,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(
         description=(
             "Extract topographic features from synthetic landscape elevation "
-            "grids for the LE-ML pipeline (Saturay et al., 2025). "
+            "grids for the LE-ML pipeline. "
             "See DATA_PROVENANCE.md for full documentation of file naming "
             "and seed conventions."
         )
