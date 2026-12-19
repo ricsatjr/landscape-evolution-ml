@@ -1227,7 +1227,7 @@ def main():
     sm = plt.cm.ScalarMappable(cmap=cmap, norm=norm)
     cbar = fig.colorbar(sm, cax=cax, orientation=implied,
                         ticks=np.arange(cbar_max + 1))
-    cbar.set_label('reach order', fontsize=10)
+    cbar.set_label('edge order', fontsize=10)
     # Labels without tick marks.
     cbar.ax.tick_params(length=0, labelsize=10)
     cbar.outline.set_linewidth(0.6)
