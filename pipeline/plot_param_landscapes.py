@@ -8,30 +8,45 @@ Row 1  A, B   the constrained parameter space: log U against log Ks coloured
 Rows 2+ C...  elevation maps of the selected landscapes, arranged across the
               (log U/Ks, log Kh/Ks) plane.
 
-Landscape selection is by nearest neighbour in log-ratio space, with targets
-given as quantiles so the figure adapts if the parameter space changes.
+Landscapes are either named with --elevts, in reading order, or chosen by
+nearest neighbour in log-ratio space, with targets given as quantiles so the
+figure adapts if the parameter space changes.
+
+Inputs
+------
+Two, both written before feature extraction, so this figure depends on
+neither the extracted features nor any trained model:
+
+  --manifest     the full steady-state manifest from
+                 01d_check_steady_state.py, which carries one row per
+                 landscape with the LE parameters, their ratios, the cell
+                 size, and the retention flag the scatters are filtered on
+  elevation      elevts-{job}-{idx}-{ts}.npy arrays from
+                 01_generate_landscapes.py, named with --elevts or found
+                 under --elevts-dir
 
 Examples
 --------
-Default 2 x 2 corners of ratio space::
+Four named landscapes at the corners of ratio space::
 
     python plot_param_landscapes.py \\
-        --data-dir outputs/features --rasnet-dir outputs/features \\
-        --out fig-param-space-landscapes.pdf --summary
+        --manifest data/landscapes/steady-state/steady-state-...-0e0cebb.csv \\
+        --elevts data/landscapes/elevts-122007-8-99.npy \\
+        --elevts data/landscapes/elevts-122009-9-99.npy \\
+        --ncols 2 --out fig-param-space-landscapes.pdf --summary
 
-Matched-ratio pairs instead of corners::
+Matched-ratio pairs chosen automatically::
 
     python plot_param_landscapes.py --mode matched --n-pairs 2 \\
-        --data-dir outputs/features --rasnet-dir outputs/features \\
+        --manifest data/landscapes/steady-state/steady-state-...-0e0cebb.csv \\
+        --elevts-dir data/landscapes \\
         --no-axis-headers --out fig-matched-pairs.pdf
 """
 
 from __future__ import annotations
 
 import argparse
-import pickle
 import sys
-import warnings
 from pathlib import Path
 
 import matplotlib
@@ -71,77 +86,92 @@ MARKER_CYCLE = ['o', 's', '^', 'D', 'v', 'P', 'X', '*']
 # Data
 # ---------------------------------------------------------------------------
 
-def load_table(data_dir, features_hash, job_ids):
-    sys.path.insert(0, str(Path(__file__).resolve().parent))
-    from pipeline_utils import load_features
-    try:
-        return load_features(data_dir, job_ids=job_ids,
-                             features_hash=features_hash)
-    except (ValueError, FileNotFoundError) as exc:
-        raise SystemExit(
-            f"Could not load feature files from '{data_dir}': {exc}\n"
-            'Check --data-dir, and pass --features-hash if several feature '
-            'file versions are present.') from exc
+def load_manifest(path, all_landscapes=False):
+    """Load the steady-state manifest written by 01d_check_steady_state.py.
 
+    One file supplies everything the figure needs about the ensemble: the LE
+    parameters and their ratios, the cell size, and which landscapes passed
+    the steady-state test. Nothing downstream of landscape generation is
+    read, so this figure does not depend on feature extraction or on any
+    trained model.
 
-def apply_retained(df, path):
-    """Restrict the feature table to the rows named in a steady-state manifest.
-
-    The manifest is the output of 01d_check_steady_state.py. Filtering here,
-    before any selection or drawing, is what scopes the scatter panels to the
-    retained ensemble rather than the full sampled population.
+    Retention is the ``narrow`` column. ``status`` is not a retention flag:
+    it reads ``ok`` for every row, including the excluded ones, which carry
+    their reason in ``exclusion_reason`` instead.
     """
     p = Path(path)
     if not p.exists():
-        raise SystemExit(f'retained manifest not found: {p}')
-    man = pd.read_csv(p)
-    key = ['job_id', 'landscape_idx', 'ts_index']
-    absent = [c for c in key if c not in man.columns]
+        raise SystemExit(f'steady-state manifest not found: {p}')
+    df = pd.read_csv(p)
+    need = ['job_id', 'landscape_idx', 'ts_index', 'u', 'kh', 'ks',
+            'u_ks', 'kh_ks', 'dx']
+    absent = [c for c in need if c not in df.columns]
     if absent:
         raise SystemExit(
-            f"{p.name} lacks column(s) {', '.join(absent)}; a retained "
-            f"manifest is expected to carry {', '.join(key)}.")
-    keep = set(map(tuple, man[key].astype(int).to_numpy()))
-    hit = np.array([tuple(int(v) for v in row) in keep
-                    for row in df[key].to_numpy()], dtype=bool)
-    out = df[hit].reset_index(drop=True)
-    if out.empty:
+            f"{p.name} lacks column(s) {', '.join(absent)}. This option wants "
+            'the full manifest, the one with a row per landscape and the LE '
+            'parameters on it, not the shorter retained list.')
+    n_all = len(df)
+    if not all_landscapes:
+        if 'narrow' not in df.columns:
+            raise SystemExit(
+                f"{p.name} has no 'narrow' column to select the retained "
+                'landscapes by. Pass --all-landscapes to plot every row.')
+        df = df[df['narrow'].astype(bool)].reset_index(drop=True)
+        if df.empty:
+            raise SystemExit(f'No landscape in {p.name} is marked retained.')
+    return df, n_all
+
+
+def elevts_path(elevts_dir, row):
+    """Reproduce 01_generate_landscapes.py's filename convention."""
+    return (Path(elevts_dir) /
+            f"elevts-{int(row['job_id'])}-{int(row['landscape_idx'])}"
+            f"-{int(row['ts_index'])}.npy")
+
+
+def with_elevts(df, elevts_dir):
+    """Restrict the selection pool to landscapes whose elevation array exists.
+
+    The selection modes pick landscapes to map, so one with no saved
+    elevation array cannot be among them: without this the modes range over
+    the whole ensemble and routinely choose landscapes that were never
+    written out. The parameter panels still show every landscape in the
+    table. Only the pool the maps are drawn from is narrowed.
+    """
+    keep = [i for i in range(len(df))
+            if elevts_path(elevts_dir, df.iloc[i]).exists()]
+    if not keep:
         raise SystemExit(
-            f'No feature row survives {p.name}. Check that the manifest and '
-            'the feature table describe the same ensemble.')
-    return out, len(df), len(man)
+            f"No landscape in the table has an elevation array in "
+            f"'{elevts_dir}'. Check --elevts-dir, or name the maps "
+            'explicitly with --elevts.')
+    return df.iloc[keep].reset_index(drop=True), len(keep)
 
 
-def rasnet_path(rasnet_dir, row, elev_err):
-    """Reproduce 02_extract_features.py's filename convention."""
-    err = int(elev_err if elev_err is not None else row.get('elev_err', 10.0))
-    return (Path(rasnet_dir) /
-            f"rasnet-n{err}-{row['job_id']}-{int(row['landscape_idx'])}"
-            f"-{int(row['ts_index'])}.pkl")
+def remap_to(cells, df):
+    """Rewrite each cell's positional index to its place in ``df``.
 
-
-def load_elevation(path, mask_invalid):
-    """Return (elevation 2-D array, dx) from a cached rasnet pickle."""
-    if not path.exists():
-        raise SystemExit(f'rasnet file not found: {path}\n'
-                         'Check --rasnet-dir and --elev-err.')
-    with warnings.catch_warnings():
-        warnings.simplefilter('ignore')
-        with open(path, 'rb') as fh:
-            obj = pickle.load(fh)
-    mg, mask = obj[1], obj[2]
-    z = np.asarray(mg.at_node['topographic__elevation']).reshape(mg.shape)
-    if mask_invalid and mask is not None:
-        m = np.asarray(mask)
-        if m.shape == z.shape:
-            z = np.where(m, z, np.nan)
-    return z, float(mg.dx)
+    Cells chosen from the restricted pool carry positions within that pool,
+    while the parameter panels mark points in the full table. The indices
+    have to be translated or the markers land on the wrong landscapes.
+    """
+    pos = {(int(r.job_id), int(r.landscape_idx), int(r.ts_index)): i
+           for i, r in enumerate(df.itertuples())}
+    for cell in cells:
+        r = cell['row']
+        k = (int(r['job_id']), int(r['landscape_idx']), int(r['ts_index']))
+        if k not in pos:
+            raise SystemExit(
+                f'selected landscape {k} is not in the table it is marked on')
+        cell['k'] = pos[k]
 
 
 def load_elevts(path, dx):
     """Return (elevation 2-D array, dx) from a saved elevation array.
 
-    A .npy carries no grid metadata, so the cell size comes from --dx.
+    A .npy carries no grid metadata, so the cell size comes from the
+    manifest's dx column.
     """
     p = Path(path)
     if not p.exists():
@@ -289,42 +319,6 @@ def select_corners(df, args):
             'q': (qx_lo, qx_hi, qy_lo, qy_hi),
             'targets': (tx[0], tx[1], ty[1], ty[0])}
     return cells, 2, 2, diag
-
-
-def parse_rasnet_name(path):
-    """Recover (job_id, landscape_idx, ts_index) from a rasnet filename.
-
-    Convention from 02_extract_features.py:
-    ``rasnet-n{elev_err}-{job_id}-{landscape_idx}-{ts_index}.pkl``
-    """
-    parts = Path(path).stem.split('-')
-    if len(parts) < 5 or parts[0] != 'rasnet':
-        raise SystemExit(
-            f"Cannot parse '{Path(path).name}'. Expected "
-            'rasnet-n{elev_err}-{job_id}-{landscape_idx}-{ts_index}.pkl')
-    return parts[2], int(parts[3]), int(parts[4])
-
-
-def select_from_paths(df, args):
-    """Use rasnet files named on the command line, in reading order."""
-    lx = np.log10(df[args.xratio].to_numpy(float))
-    ly = np.log10(df[args.yratio].to_numpy(float))
-    ncols = args.ncols
-    cells = []
-    for i, path in enumerate(args.rasnet):
-        jid, idx, ts = parse_rasnet_name(path)
-        m = ((df['job_id'].astype(str) == str(jid)) &
-             (df['landscape_idx'].astype(int) == idx) &
-             (df['ts_index'].astype(int) == ts))
-        if not m.any():
-            raise SystemExit(
-                f'{Path(path).name} names job {jid}, index {idx}, ts {ts}, '
-                'which is not in the feature table.')
-        k = int(np.flatnonzero(m.to_numpy())[0])
-        cells.append({'k': k, 'row': df.iloc[k], 'lx': float(lx[k]),
-                      'ly': float(ly[k]), 'path': Path(path),
-                      'ix': i % ncols, 'iy': i // ncols})
-    return cells, int(np.ceil(len(cells) / ncols)), ncols
 
 
 def parse_elevts_name(path):
@@ -571,12 +565,8 @@ def build_figure(df, cells, mrows, mcols, args, full_df=None):
 
     # Preload the grids once, then pick a window every map can supply.
     for cell in cells:
-        if cell.get('elevts') is not None:
-            cell['z'], cell['dx'] = load_elevts(cell['elevts'], args.dx)
-        else:
-            p = cell.get('path') or rasnet_path(args.rasnet_dir, cell['row'],
-                                                args.elev_err)
-            cell['z'], cell['dx'] = load_elevation(p, args.mask)
+        p = cell.get('elevts') or elevts_path(args.elevts_dir, cell['row'])
+        cell['z'], cell['dx'] = load_elevts(p, float(cell['row']['dx']))
         if args.transpose:
             cell['z'] = cell['z'].T
 
@@ -600,8 +590,7 @@ def build_figure(df, cells, mrows, mcols, args, full_df=None):
         if keep_cols == n_cols_avail:
             msg += ('\n  No horizontal cropping: the requested window is at '
                     'least as wide as the grid. If the maps look too long, '
-                    'the array may be transposed - try --transpose, or run '
-                    'diagnose_rasnet.py.')
+                    'the array may be transposed - try --transpose.')
         print(msg)
 
     # Rows 2+: landscape maps
@@ -623,7 +612,7 @@ def build_figure(df, cells, mrows, mcols, args, full_df=None):
             map_axes[(r, c)] = ax
 
     # Headers describe the ratio axes of the map grid, so they apply whenever
-    # the maps are laid out as one, including when plotted from --rasnet paths.
+    # the maps are laid out as one, including when named with --elevts.
     if args.axis_headers and mrows > 1 and mcols > 1:
         xl = RATIO_TEX.get(args.xratio, args.xratio)
         yl = RATIO_TEX.get(args.yratio, args.yratio)
@@ -656,31 +645,28 @@ def parse_args(argv=None):
         formatter_class=argparse.RawDescriptionHelpFormatter)
 
     io = p.add_argument_group('input / output')
-    io.add_argument('--data-dir', default='outputs/features')
-    io.add_argument('--rasnet-dir', default=None,
-                    help='Defaults to --data-dir.')
-    io.add_argument('--features-hash', default=None)
-    io.add_argument('--job-ids', nargs='+', default=None)
-    io.add_argument('--retained-csv', default=None, metavar='PATH',
-                    help='Steady-state manifest from 01d_check_steady_state. '
-                         'The feature table is restricted to its (job_id, '
-                         'landscape_idx, ts_index) rows before anything is '
-                         'selected or drawn, so the scatter panels show the '
-                         'retained ensemble and not the full sampled '
-                         'population.')
-    io.add_argument('--elev-err', type=float, default=None)
+    io.add_argument('--manifest', required=True, metavar='PATH',
+                    help='The full steady-state manifest written by '
+                         '01d_check_steady_state.py: one row per landscape, '
+                         'carrying the LE parameters, their ratios and the '
+                         'cell size. This is the only table the figure reads, '
+                         'so nothing downstream of landscape generation is '
+                         'needed. Not the shorter retained list, which has no '
+                         'parameters on it.')
+    io.add_argument('--all-landscapes', action='store_true',
+                    help='Plot every row of the manifest. By default only '
+                         'those marked retained by its narrow column are '
+                         'plotted.')
+    io.add_argument('--elevts-dir', default='data/landscapes', metavar='DIR',
+                    help='Where elevts-{job}-{idx}-{ts}.npy files are found, '
+                         'for maps of landscapes chosen by a selection mode. '
+                         'Ignored when the maps are named with --elevts.')
     io.add_argument('--out', default='fig-param-space-landscapes.pdf')
     io.add_argument('--dpi', type=int, default=600)
     io.add_argument('--select-only', action='store_true',
                     help='Run the selection, report the chosen landscapes and '
                          'the command to plot them, then stop. Reads only the '
-                         'feature table; no rasnet file is opened.')
-    io.add_argument('--rasnet', action='append', default=None, metavar='PATH',
-                    help='Plot these rasnet files, in reading order, instead '
-                         'of selecting. Each filename is parsed for its job '
-                         'id, landscape index and timestep, which are looked '
-                         'up in the feature table for the markers on A and B. '
-                         'Repeatable.')
+                         'manifest; no elevation array is opened.')
     io.add_argument('--summary', action='store_true')
 
     pn = p.add_argument_group('parameter-space panels')
@@ -737,9 +723,9 @@ def parse_args(argv=None):
                          'instead of selecting. Each filename is parsed for '
                          'its job id, landscape index and timestep, which are '
                          'looked up in the feature table for the markers on '
-                         'the parameter panels. Cell size comes from --dx, '
-                         'since a .npy carries no grid metadata. Mutually '
-                         'exclusive with --rasnet.')
+                         'the parameter panels. Cell size comes from the '
+                         "manifest's dx column, "
+                         'since a .npy carries no grid metadata.')
     se.add_argument('--landscape', action='append', nargs=3,
                     metavar=('JOB_ID', 'IDX', 'TS'), default=None)
 
@@ -766,10 +752,6 @@ def parse_args(argv=None):
                      help='Explicit per-row heights, overriding '
                           '--param-row-height.')
     lay.add_argument('--length-scale', type=float, default=1000.0)
-    lay.add_argument('--dx', type=float, default=30.0,
-                     help='Cell size in metres for --elevts arrays. Ignored '
-                          'for rasnet files, whose dx comes from the stored '
-                          'grid.')
     lay.add_argument('--map-aspect', type=float, default=2.0,
                      help='Length-to-height ratio of the map window. The '
                           'height is the smallest available across the '
@@ -806,7 +788,6 @@ def parse_args(argv=None):
     st.add_argument('--full-alpha', type=float, default=0.55)
     st.add_argument('--alpha', type=float, default=0.5)
     st.add_argument('--interpolation', default='nearest')
-    st.add_argument('--mask', dest='mask', action='store_true', default=False)
     st.add_argument('--rasterize', dest='rasterize', action='store_true',
                     default=True)
     st.add_argument('--no-rasterize', dest='rasterize', action='store_false')
@@ -905,13 +886,8 @@ def parse_args(argv=None):
     a = p.parse_args(argv)
     if a.panel is None:
         a.panel = [list(t) for t in DEFAULT_PARAM_PANELS]
-    if a.rasnet_dir is None:
-        a.rasnet_dir = a.data_dir
     if a.mode == 'explicit' and not a.landscape:
         p.error('--mode explicit requires at least one --landscape')
-    if a.elevts and a.rasnet:
-        p.error('--elevts and --rasnet are mutually exclusive: each names a '
-                'map source, and the maps come from one or the other')
     return a
 
 
@@ -927,24 +903,27 @@ def main(argv=None):
         'ps.fonttype': 42,
     })
 
-    full_df = load_table(args.data_dir, args.features_hash, args.job_ids)
-    retained_note = None
-    if args.retained_csv:
-        full_df, n_before, n_manifest = apply_retained(full_df,
-                                                       args.retained_csv)
-        retained_note = (f'{Path(args.retained_csv).name}: kept '
-                         f'{len(full_df):,} of {n_before:,} feature rows '
-                         f'({n_manifest:,} rows in the manifest)')
+    full_df, n_all = load_manifest(args.manifest, args.all_landscapes)
+    retained_note = (
+        f'{Path(args.manifest).name}: all {n_all:,} landscapes'
+        if args.all_landscapes else
+        f'{Path(args.manifest).name}: {len(full_df):,} retained '
+        f'of {n_all:,} landscapes')
     df, filt_notes = apply_filters(full_df, args.filter)
+    pool_note = None
     if args.elevts:
+        # Maps named outright: the pool is the table, and the positions the
+        # selection returns already refer to it.
         res = select_from_elevts(df, args)
-    elif args.rasnet:
-        res = select_from_paths(df, args)
     else:
+        pool, n_pool = with_elevts(df, args.elevts_dir)
+        pool_note = (f'{n_pool:,} of {len(df):,} landscapes have an '
+                     f"elevation array in '{args.elevts_dir}'")
         select = {'grid': select_grid, 'matched': select_matched,
                   'corners': select_corners,
                   'explicit': select_explicit}[args.mode]
-        res = select(df, args)
+        res = select(pool, args)
+        remap_to(res[0], df)
     cells, mrows, mcols = res[0], res[1], res[2]
     diag = res[3] if len(res) > 3 else None
 
@@ -952,6 +931,8 @@ def main(argv=None):
     if args.summary or args.select_only:
         if retained_note:
             print('\nRetained: ' + retained_note)
+        if pool_note:
+            print('\nSelection pool: ' + pool_note)
         if filt_notes:
             print('\nFilters: ' + '; '.join(filt_notes))
         if diag and 'q' in diag:
@@ -979,22 +960,20 @@ def main(argv=None):
                   f"log ks={np.log10(r['ks']):6.3f}")
 
     if args.select_only:
-        rd = Path(args.rasnet_dir)
-        paths = [rd / rasnet_path(rd, c['row'], args.elev_err).name
-                 for c in cells]
+        paths = [elevts_path(args.elevts_dir, c['row']) for c in cells]
         missing = [p for p in paths if not p.exists()]
-        print('\nrasnet files:')
+        print('\nelevation arrays:')
         for lab, p in zip(letters, paths):
             print(f"  {lab}  {p}{'   [MISSING]' if not p.exists() else ''}")
         print('\nTo plot these exact landscapes:\n')
         lines = [f'  python {Path(__file__).name}',
-                 f'      --data-dir {args.data_dir}']
-        lines += [f'      --rasnet {p}' for p in paths]
+                 f'      --manifest {args.manifest}']
+        lines += [f'      --elevts {p}' for p in paths]
         lines += ['      --out fig-param-space-landscapes.pdf']
         print(' \\\n'.join(lines))
         if missing:
             print(f'\nNote: {len(missing)} file(s) not found in '
-                  f"'{args.rasnet_dir}'. Check --rasnet-dir and --elev-err.")
+                  f"'{args.elevts_dir}'. Check --elevts-dir.")
         return 0
 
     fig = build_figure(df, cells, mrows, mcols, args,
