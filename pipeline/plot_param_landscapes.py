@@ -36,6 +36,7 @@ from pathlib import Path
 
 import matplotlib
 import numpy as np
+import pandas as pd
 
 CM_PER_INCH = 2.54
 
@@ -83,6 +84,34 @@ def load_table(data_dir, features_hash, job_ids):
             'file versions are present.') from exc
 
 
+def apply_retained(df, path):
+    """Restrict the feature table to the rows named in a steady-state manifest.
+
+    The manifest is the output of 01d_check_steady_state.py. Filtering here,
+    before any selection or drawing, is what scopes the scatter panels to the
+    retained ensemble rather than the full sampled population.
+    """
+    p = Path(path)
+    if not p.exists():
+        raise SystemExit(f'retained manifest not found: {p}')
+    man = pd.read_csv(p)
+    key = ['job_id', 'landscape_idx', 'ts_index']
+    absent = [c for c in key if c not in man.columns]
+    if absent:
+        raise SystemExit(
+            f"{p.name} lacks column(s) {', '.join(absent)}; a retained "
+            f"manifest is expected to carry {', '.join(key)}.")
+    keep = set(map(tuple, man[key].astype(int).to_numpy()))
+    hit = np.array([tuple(int(v) for v in row) in keep
+                    for row in df[key].to_numpy()], dtype=bool)
+    out = df[hit].reset_index(drop=True)
+    if out.empty:
+        raise SystemExit(
+            f'No feature row survives {p.name}. Check that the manifest and '
+            'the feature table describe the same ensemble.')
+    return out, len(df), len(man)
+
+
 def rasnet_path(rasnet_dir, row, elev_err):
     """Reproduce 02_extract_features.py's filename convention."""
     err = int(elev_err if elev_err is not None else row.get('elev_err', 10.0))
@@ -107,6 +136,22 @@ def load_elevation(path, mask_invalid):
         if m.shape == z.shape:
             z = np.where(m, z, np.nan)
     return z, float(mg.dx)
+
+
+def load_elevts(path, dx):
+    """Return (elevation 2-D array, dx) from a saved elevation array.
+
+    A .npy carries no grid metadata, so the cell size comes from --dx.
+    """
+    p = Path(path)
+    if not p.exists():
+        raise SystemExit(f'elevts file not found: {p}')
+    z = np.asarray(np.load(p), dtype=float)
+    if z.ndim != 2:
+        raise SystemExit(
+            f'{p.name} holds a {z.ndim}-D array; a 2-D elevation grid is '
+            'expected.')
+    return z, float(dx)
 
 
 def nearest_row(lx, ly, tx, ty, exclude=()):
@@ -282,6 +327,43 @@ def select_from_paths(df, args):
     return cells, int(np.ceil(len(cells) / ncols)), ncols
 
 
+def parse_elevts_name(path):
+    """Recover (job_id, landscape_idx, ts_index) from an elevts filename.
+
+    Convention from 01_generate_landscapes.py:
+    ``elevts-{job_id}-{landscape_idx}-{ts_index}.npy``
+    """
+    parts = Path(path).stem.split('-')
+    if len(parts) < 4 or parts[0] != 'elevts':
+        raise SystemExit(
+            f"Cannot parse '{Path(path).name}'. Expected "
+            'elevts-{job_id}-{landscape_idx}-{ts_index}.npy')
+    return parts[1], int(parts[2]), int(parts[3])
+
+
+def select_from_elevts(df, args):
+    """Use elevation arrays named on the command line, in reading order."""
+    lx = np.log10(df[args.xratio].to_numpy(float))
+    ly = np.log10(df[args.yratio].to_numpy(float))
+    ncols = args.ncols
+    cells = []
+    for i, path in enumerate(args.elevts):
+        jid, idx, ts = parse_elevts_name(path)
+        m = ((df['job_id'].astype(str) == str(jid)) &
+             (df['landscape_idx'].astype(int) == idx) &
+             (df['ts_index'].astype(int) == ts))
+        if not m.any():
+            raise SystemExit(
+                f'{Path(path).name} names job {jid}, index {idx}, ts {ts}, '
+                'which is not in the feature table. Under --retained-csv '
+                'that includes landscapes the steady-state manifest excludes.')
+        k = int(np.flatnonzero(m.to_numpy())[0])
+        cells.append({'k': k, 'row': df.iloc[k], 'lx': float(lx[k]),
+                      'ly': float(ly[k]), 'elevts': Path(path),
+                      'ix': i % ncols, 'iy': i // ncols})
+    return cells, int(np.ceil(len(cells) / ncols)), ncols
+
+
 def select_explicit(df, args):
     lx = np.log10(df[args.xratio].to_numpy(float))
     ly = np.log10(df[args.yratio].to_numpy(float))
@@ -369,13 +451,19 @@ def draw_param_panel(ax, df, spec, cells, letters, args, letter, full_df=None):
 
     ax.text(args.letter_x, args.letter_y, letter, transform=ax.transAxes,
             fontsize=args.letter_size, fontweight=args.letter_weight,
-            va='bottom', ha='left')
+            va=args.letter_va, ha=args.letter_ha)
 
 
 def draw_map(ax, cell, args, letter, show_x, show_y, window):
     import matplotlib.pyplot as plt
 
     z, dx = cell['z'], cell['dx']
+    # Elevation range of the whole landscape, taken before the crop. The crop
+    # is a viewing choice; the colour scale and the relief are properties of
+    # the landscape the LE parameters produced, so both are fixed here and
+    # neither moves when the window changes.
+    zmin = float(np.nanmin(z))
+    zmax = float(np.nanmax(z))
     ny, nx = z.shape
     keep_cols, keep_rows = window          # in array cells, not distance
 
@@ -397,7 +485,8 @@ def draw_map(ax, cell, args, letter, show_x, show_y, window):
         ext = [0, nx * dx / args.length_scale, ny * dx / args.length_scale, 0]
 
     im = ax.imshow(z, cmap=args.map_cmap, extent=ext, origin='upper',
-                   interpolation=args.interpolation, rasterized=args.rasterize)
+                   interpolation=args.interpolation, rasterized=args.rasterize,
+                   vmin=zmin, vmax=zmax)
     ax.set_aspect('equal')
     ax.tick_params(labelsize=args.tick_size, length=2.5, width=0.6)
     if not show_x:
@@ -414,7 +503,9 @@ def draw_map(ax, cell, args, letter, show_x, show_y, window):
 
     ax.text(args.letter_x, args.letter_y, letter, transform=ax.transAxes,
             fontsize=args.letter_size, fontweight=args.letter_weight,
-            va='bottom', ha='left')
+            va=args.letter_va, ha=args.letter_ha,
+            bbox=dict(boxstyle='square,pad=0.22', fc='white', ec='none',
+                      alpha=args.letter_bbox_alpha))
     if args.annotate_ratios:
         ax.text(0.02, 0.96,
                 f"$\\log\\,{RATIO_TEX.get(args.xratio, args.xratio)}"
@@ -423,6 +514,12 @@ def draw_map(ax, cell, args, letter, show_x, show_y, window):
                 f"={cell['ly']:.2f}$",
                 transform=ax.transAxes, fontsize=args.annot_size,
                 va='top', ha='left', linespacing=1.5,
+                bbox=dict(boxstyle='square,pad=0.22', fc='white', ec='none',
+                          alpha=0.7))
+    if args.annotate_relief:
+        ax.text(0.02, 0.96, f'relief {zmax - zmin:,.0f} m',
+                transform=ax.transAxes, fontsize=args.annot_size,
+                va='top', ha='left',
                 bbox=dict(boxstyle='square,pad=0.22', fc='white', ec='none',
                           alpha=0.7))
 
@@ -474,9 +571,12 @@ def build_figure(df, cells, mrows, mcols, args, full_df=None):
 
     # Preload the grids once, then pick a window every map can supply.
     for cell in cells:
-        p = cell.get('path') or rasnet_path(args.rasnet_dir, cell['row'],
-                                            args.elev_err)
-        cell['z'], cell['dx'] = load_elevation(p, args.mask)
+        if cell.get('elevts') is not None:
+            cell['z'], cell['dx'] = load_elevts(cell['elevts'], args.dx)
+        else:
+            p = cell.get('path') or rasnet_path(args.rasnet_dir, cell['row'],
+                                                args.elev_err)
+            cell['z'], cell['dx'] = load_elevation(p, args.mask)
         if args.transpose:
             cell['z'] = cell['z'].T
 
@@ -561,6 +661,13 @@ def parse_args(argv=None):
                     help='Defaults to --data-dir.')
     io.add_argument('--features-hash', default=None)
     io.add_argument('--job-ids', nargs='+', default=None)
+    io.add_argument('--retained-csv', default=None, metavar='PATH',
+                    help='Steady-state manifest from 01d_check_steady_state. '
+                         'The feature table is restricted to its (job_id, '
+                         'landscape_idx, ts_index) rows before anything is '
+                         'selected or drawn, so the scatter panels show the '
+                         'retained ensemble and not the full sampled '
+                         'population.')
     io.add_argument('--elev-err', type=float, default=None)
     io.add_argument('--out', default='fig-param-space-landscapes.pdf')
     io.add_argument('--dpi', type=int, default=600)
@@ -625,6 +732,14 @@ def parse_args(argv=None):
                     help='Override --q-high for the y ratio only.')
     se.add_argument('--n-pairs', type=int, default=2)
     se.add_argument('--match-pool', type=int, default=25)
+    se.add_argument('--elevts', action='append', default=None, metavar='PATH',
+                    help='Plot these elevation arrays, in reading order, '
+                         'instead of selecting. Each filename is parsed for '
+                         'its job id, landscape index and timestep, which are '
+                         'looked up in the feature table for the markers on '
+                         'the parameter panels. Cell size comes from --dx, '
+                         'since a .npy carries no grid metadata. Mutually '
+                         'exclusive with --rasnet.')
     se.add_argument('--landscape', action='append', nargs=3,
                     metavar=('JOB_ID', 'IDX', 'TS'), default=None)
 
@@ -651,6 +766,10 @@ def parse_args(argv=None):
                      help='Explicit per-row heights, overriding '
                           '--param-row-height.')
     lay.add_argument('--length-scale', type=float, default=1000.0)
+    lay.add_argument('--dx', type=float, default=30.0,
+                     help='Cell size in metres for --elevts arrays. Ignored '
+                          'for rasnet files, whose dx comes from the stored '
+                          'grid.')
     lay.add_argument('--map-aspect', type=float, default=2.0,
                      help='Length-to-height ratio of the map window. The '
                           'height is the smallest available across the '
@@ -765,6 +884,10 @@ def parse_args(argv=None):
                     action='store_false')
     tx.add_argument('--annotate-ratios', dest='annotate_ratios',
                     action='store_true', default=False)
+    tx.add_argument('--annotate-relief', dest='annotate_relief',
+                    action='store_true', default=False,
+                    help='Annotate each map with the relief of the plotted '
+                         'window, as its maximum minus its minimum elevation.')
     tx.add_argument('--annot-size', type=float, default=7.0)
     tx.add_argument('--map-xlabel', default='distance, km')
     tx.add_argument('--map-xlabel-x', type=float, default=0.5)
@@ -773,6 +896,10 @@ def parse_args(argv=None):
     tx.add_argument('--letter-weight', default='bold')
     tx.add_argument('--letter-x', type=float, default=-0.015)
     tx.add_argument('--letter-y', type=float, default=1.02)
+    tx.add_argument('--letter-ha', default='left',
+                    choices=['left', 'center', 'right'])
+    tx.add_argument('--letter-va', default='bottom',
+                    choices=['bottom', 'center', 'top'])
     tx.add_argument('--letter-bbox-alpha', type=float, default=0.65)
 
     a = p.parse_args(argv)
@@ -782,6 +909,9 @@ def parse_args(argv=None):
         a.rasnet_dir = a.data_dir
     if a.mode == 'explicit' and not a.landscape:
         p.error('--mode explicit requires at least one --landscape')
+    if a.elevts and a.rasnet:
+        p.error('--elevts and --rasnet are mutually exclusive: each names a '
+                'map source, and the maps come from one or the other')
     return a
 
 
@@ -798,8 +928,17 @@ def main(argv=None):
     })
 
     full_df = load_table(args.data_dir, args.features_hash, args.job_ids)
+    retained_note = None
+    if args.retained_csv:
+        full_df, n_before, n_manifest = apply_retained(full_df,
+                                                       args.retained_csv)
+        retained_note = (f'{Path(args.retained_csv).name}: kept '
+                         f'{len(full_df):,} of {n_before:,} feature rows '
+                         f'({n_manifest:,} rows in the manifest)')
     df, filt_notes = apply_filters(full_df, args.filter)
-    if args.rasnet:
+    if args.elevts:
+        res = select_from_elevts(df, args)
+    elif args.rasnet:
         res = select_from_paths(df, args)
     else:
         select = {'grid': select_grid, 'matched': select_matched,
@@ -811,6 +950,8 @@ def main(argv=None):
 
     letters = list('ABCDEFGHIJKLMNOP')[len(args.panel):]
     if args.summary or args.select_only:
+        if retained_note:
+            print('\nRetained: ' + retained_note)
         if filt_notes:
             print('\nFilters: ' + '; '.join(filt_notes))
         if diag and 'q' in diag:
